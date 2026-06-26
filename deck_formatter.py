@@ -12,6 +12,8 @@ from card_formatter import FACTION_COLORS, TYPE_LABELS
 
 DECK_API_URL = "https://de.marvelcdb.com/api/public/deck/{deck_id}"
 DECK_VIEW_URL = "https://de.marvelcdb.com/deck/view/{deck_id}"
+DECKLIST_API_URL = "https://de.marvelcdb.com/api/public/decklist/{deck_id}"
+DECKLIST_VIEW_URL = "https://de.marvelcdb.com/decklist/view/{deck_id}"
 CARD_VIEW_URL = "https://de.marvelcdb.com/card/{code}"
 
 _TYPE_ORDER = ("hero", "alter_ego", "ally", "event", "support", "upgrade", "resource")
@@ -41,16 +43,34 @@ _FORMAT_LABELS_DE = {
 _FIELD_VALUE_LIMIT = 1024
 
 
-async def fetch_deck(session: aiohttp.ClientSession, deck_id: str) -> dict | None:
-    url = DECK_API_URL.format(deck_id=deck_id)
-    try:
-        async with session.get(url) as resp:
-            if resp.status == 404:
-                return None
-            resp.raise_for_status()
-            return await resp.json(content_type=None)
-    except Exception:
-        return None
+async def fetch_deck(
+    session: aiohttp.ClientSession, deck_id: str, kind: str | None = None
+) -> dict | None:
+    """Lädt ein Deck von MarvelCDB.
+
+    MarvelCDB unterscheidet zwei Arten mit **getrennten ID-Räumen und
+    Endpoints**: veröffentlichte Decklisten (`/api/public/decklist/{id}`) und
+    gespeicherte Decks (`/api/public/deck/{id}`). `kind` ('deck'/'decklist')
+    legt die bevorzugte Reihenfolge fest, das jeweils andere wird als Fallback
+    versucht.
+
+    Achtung: Der `/deck/`-Endpoint liefert für unbekannte IDs **Status 200 mit
+    HTML** (die Deckbuilder-Seite) statt eines 404 – deshalb wird hier auf
+    gültiges JSON mit `slots` geprüft, statt nur den Status auszuwerten."""
+    order = ("deck", "decklist") if kind == "deck" else ("decklist", "deck")
+    apis = {"deck": DECK_API_URL, "decklist": DECKLIST_API_URL}
+    for k in order:
+        try:
+            async with session.get(apis[k].format(deck_id=deck_id)) as resp:
+                if resp.status != 200:
+                    continue
+                data = await resp.json(content_type=None)
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("slots"):
+            data["_kind"] = k
+            return data
+    return None
 
 
 def _aspect_marker(faction_code: str | None, custom_emojis: dict) -> str:
@@ -91,11 +111,22 @@ def _aspect_color(deck: dict) -> int:
     return FACTION_COLORS.get(aspect) or FACTION_COLORS["hero"]
 
 
-def _total_cards(deck: dict) -> int:
-    return sum((deck.get("slots") or {}).values())
+def deck_card_count(deck: dict, cards_by_code: dict | None = None) -> int:
+    """Deckgröße nach Marvel-Champions-Regel: **Permanent-Karten zählen NICHT
+    mit** (sie starten im Spiel und gehören nicht zur 40/50-Deckgröße). Ohne
+    `cards_by_code` kann der Permanent-Status nicht bestimmt werden → es werden
+    alle Slots gezählt (Fallback)."""
+    total = 0
+    for code, qty in (deck.get("slots") or {}).items():
+        card = cards_by_code.get(code) if cards_by_code else None
+        if card and card.get("permanent"):
+            continue
+        total += qty
+    return total
 
 
-def build_deck_summary_embed(deck: dict, custom_emojis: dict) -> discord.Embed:
+def build_deck_summary_embed(deck: dict, custom_emojis: dict,
+                             cards_by_code: dict | None = None) -> discord.Embed:
     """Kompakte Übersicht für die Hauptnachricht – ohne Kartenliste."""
     meta = _parse_meta(deck)
     aspect = meta.get("aspect")
@@ -112,9 +143,10 @@ def build_deck_summary_embed(deck: dict, custom_emojis: dict) -> discord.Embed:
         desc_parts.append(f"**Aspekt:** {marker} {aspect_label}".strip())
     if fmt:
         desc_parts.append(f"**Format:** {_FORMAT_LABELS_DE.get(fmt, fmt.capitalize())}")
-    desc_parts.append(f"**Karten:** {_total_cards(deck)}")
+    desc_parts.append(f"**Karten:** {deck_card_count(deck, cards_by_code)}")
     if deck_id is not None:
-        desc_parts.append(f"[Auf marvelcdb öffnen]({DECK_VIEW_URL.format(deck_id=deck_id)})")
+        view_tmpl = DECKLIST_VIEW_URL if deck.get("_kind") == "decklist" else DECK_VIEW_URL
+        desc_parts.append(f"[Auf marvelcdb öffnen]({view_tmpl.format(deck_id=deck_id)})")
 
     return discord.Embed(
         title=deck_name,
@@ -149,7 +181,6 @@ def build_deck_list_embed(deck: dict, cards_by_code: dict, custom_emojis: dict) 
         groups.setdefault(type_code, []).append((name, qty, faction, url))
 
     ordered_types = list(_TYPE_ORDER) + sorted(t for t in groups if t not in _TYPE_ORDER)
-    total = 0
     for type_code in ordered_types:
         entries = groups.get(type_code)
         if not entries:
@@ -162,7 +193,6 @@ def build_deck_list_embed(deck: dict, cards_by_code: dict, custom_emojis: dict) 
             suffix = f" {marker}" if marker else ""
             lines.append(f"{qty}× [{name}]({url}){suffix}")
             group_count += qty
-        total += group_count
         label = TYPE_LABELS.get(type_code, type_code.capitalize())
         embed.add_field(
             name=f"{label} ({group_count})",
@@ -173,11 +203,11 @@ def build_deck_list_embed(deck: dict, cards_by_code: dict, custom_emojis: dict) 
     if unknown:
         unknown.sort(key=lambda e: e[0])
         lines = [f"{qty}× ⚠ {code}" for code, qty in unknown]
-        for _, qty in unknown:
-            total += qty
         embed.add_field(name="Unbekannt", value=_truncate_field(lines), inline=False)
 
-    footer_bits = [f"{total} Karten"]
+    # Deckgröße im Footer ohne Permanent-Karten (MC-Regel); die Gruppen oben
+    # listen sie weiterhin auf.
+    footer_bits = [f"{deck_card_count(deck, cards_by_code)} Karten"]
     if deck_id is not None:
         footer_bits.append(f"Deck-ID {deck_id}")
     embed.set_footer(text=" • ".join(footer_bits))

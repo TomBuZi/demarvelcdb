@@ -1,3 +1,4 @@
+import io
 import re
 import asyncio
 import aiohttp
@@ -5,6 +6,7 @@ import discord
 from discord.ext import commands
 from card_formatter import build_embed, TYPE_LABELS, search_cards
 from deck_formatter import fetch_deck, build_deck_summary_embed, build_deck_list_embed
+from deck_image import render_deck_image
 from rulebook_search import search_rules
 
 PAGE_SIZE = 20
@@ -308,24 +310,47 @@ class CardView(discord.ui.View):
                 pass
 
 
+def _deck_file(image_bytes: bytes, deck_id) -> discord.File:
+    return discord.File(io.BytesIO(image_bytes), filename=f"deck_{deck_id}.png")
+
+
+async def _post_deck(send, summary, image_bytes, list_embed, deck_id) -> None:
+    """Postet ein Deck: Übersichts-Embed + Grafik. Fällt auf die
+    Text-Kartenliste zurück, wenn keine Grafik erzeugt werden konnte."""
+    await send(embed=summary)
+    if image_bytes:
+        await send(file=_deck_file(image_bytes, deck_id))
+    else:
+        await send(embed=list_embed)
+
+
 class DeckConfirmView(discord.ui.View):
     """Im Kanal angezeigte Bestätigung, ob ein per Link erkanntes Deck
     gepostet werden soll. Sichtbar für alle, Buttons nur für den Linker.
-    „Ja" → Summary + Liste im Kanal, Prompt wird zu Bestätigung. „Nein" →
-    Prompt wird gelöscht. Timeout → nur Buttons verschwinden."""
+    „Ja" → Grafik wird erst jetzt gerendert und gepostet. „Nein" → Prompt
+    wird gelöscht. Timeout → nur Buttons verschwinden.
+
+    Die (teure) Grafik wird bewusst NICHT vorab erzeugt, sondern erst nach
+    „Ja" – so wird nichts gerechnet, wenn keine Anzeige gewünscht ist."""
 
     def __init__(
         self,
+        deck: dict,
+        cards_by_code: dict,
+        emojis: dict,
         summary: discord.Embed,
-        list_embed: discord.Embed,
+        deck_id: str,
         requester_id: int,
         channel: discord.abc.Messageable,
     ):
         super().__init__(timeout=300)
-        self.summary      = summary
-        self.list_embed   = list_embed
-        self.requester_id = requester_id
-        self.channel      = channel
+        self.deck          = deck
+        self.cards_by_code = cards_by_code
+        self.emojis        = emojis
+        self.summary       = summary
+        self.deck_id       = deck_id
+        self.requester_id  = requester_id
+        self.channel       = channel
         self.message: discord.Message | None = None
 
         yes = discord.ui.Button(label="Ja, anzeigen", style=discord.ButtonStyle.success)
@@ -347,10 +372,13 @@ class DeckConfirmView(discord.ui.View):
 
     async def _yes(self, interaction: discord.Interaction):
         await interaction.response.edit_message(
-            content="✓ Deck wird angezeigt.", embed=None, view=None,
+            content="✓ Deck wird erzeugt …", embed=None, view=None,
         )
-        await self.channel.send(embed=self.summary)
-        await self.channel.send(embed=self.list_embed)
+        async with aiohttp.ClientSession() as session:
+            image_bytes = await render_deck_image(self.deck, self.cards_by_code, session)
+        list_embed = build_deck_list_embed(self.deck, self.cards_by_code, self.emojis)
+        await _post_deck(self.channel.send, self.summary, image_bytes,
+                         list_embed, self.deck_id)
         self.stop()
 
     async def _no(self, interaction: discord.Interaction):
@@ -548,22 +576,25 @@ class Marvel(commands.Cog):
             return
 
         deck_queries = re.findall(r'\[\[deck:(\d+)]]', message.content, re.IGNORECASE)
-        url_deck_ids = re.findall(
-            r'https?://(?:[a-z0-9-]+\.)?marvelcdb\.com/(?:deck|decklist)/view/(\d+)',
+        url_decks = re.findall(
+            r'https?://(?:[a-z0-9-]+\.)?marvelcdb\.com/(deck|decklist)/view/(\d+)',
             message.content,
             re.IGNORECASE,
         )
-        seen_decks: set[str] = set()
+        # Schlüssel inkl. Art, da Decks und Decklisten getrennte ID-Räume haben
+        # (dieselbe Zahl kann beides sein).
+        seen_decks: set[tuple[str, str]] = set()
         for deck_id in deck_queries:
-            if deck_id in seen_decks:
+            if ("bracket", deck_id) in seen_decks:
                 continue
-            seen_decks.add(deck_id)
+            seen_decks.add(("bracket", deck_id))
             await self._handle_deck(message, deck_id, ask=False)
-        for deck_id in url_deck_ids:
-            if deck_id in seen_decks:
+        for kind, deck_id in url_decks:
+            kind = kind.lower()
+            if (kind, deck_id) in seen_decks:
                 continue
-            seen_decks.add(deck_id)
-            await self._handle_deck(message, deck_id, ask=True)
+            seen_decks.add((kind, deck_id))
+            await self._handle_deck(message, deck_id, kind=kind, ask=True)
 
         queries = re.findall(r'\[\[(?!deck:)(.+?)]]', message.content, re.IGNORECASE)
         if not queries:
@@ -607,43 +638,53 @@ class Marvel(commands.Cog):
         view = RuleSelectView(matches, requester_id=message.author.id, custom_emojis=emojis)
         await message.channel.send(prompt, view=view)
 
-    async def _handle_deck(self, message: discord.Message, deck_id: str, *, ask: bool):
+    async def _handle_deck(self, message: discord.Message, deck_id: str, *,
+                           ask: bool, kind: str | None = None):
         """`ask=False` (Bracket-Form): Deck direkt im Kanal posten.
         `ask=True` (marvelcdb-Link): User per DM fragen, ob das Deck im Kanal
-        angezeigt werden soll."""
+        angezeigt werden soll. `kind` ('deck'/'decklist') stammt aus der URL und
+        wählt den passenden API-Endpoint."""
         async with message.channel.typing():
-            try:
-                async with aiohttp.ClientSession() as session:
-                    deck = await fetch_deck(session, deck_id)
-            except Exception as e:
-                await message.channel.send(f"Fehler beim Laden des Decks {deck_id}: {e}")
-                return
-
-            if deck is None:
-                await message.channel.send(
-                    f"Deck {deck_id} nicht gefunden oder nicht öffentlich."
-                )
-                return
-
             try:
                 cards = await self.bot.get_de_cards()
             except Exception as e:
                 await message.channel.send(f"Fehler beim Laden der Karten: {e}")
                 return
 
-        cards_by_code = {c["code"]: c for c in cards}
-        emojis = self._custom_emojis()
-        summary = build_deck_summary_embed(deck, emojis)
-        list_embed = build_deck_list_embed(deck, cards_by_code, emojis)
+            try:
+                async with aiohttp.ClientSession() as session:
+                    deck = await fetch_deck(session, deck_id, kind)
+                    if deck is None:
+                        await message.channel.send(
+                            f"Deck {deck_id} nicht gefunden oder nicht öffentlich."
+                        )
+                        return
+                    cards_by_code = {c["code"]: c for c in cards}
+                    emojis = self._custom_emojis()
+                    summary = build_deck_summary_embed(deck, emojis, cards_by_code)
+                    # Direktanzeige (Bracket-Form): gleich rendern, Session ist offen.
+                    # Rückfrage-Form (Link): erst nach „Ja" rendern (im View),
+                    # damit nichts gerechnet wird, wenn niemand das Deck sehen will.
+                    image_bytes = (
+                        await render_deck_image(deck, cards_by_code, session)
+                        if not ask else None
+                    )
+            except Exception as e:
+                await message.channel.send(f"Fehler beim Laden des Decks {deck_id}: {e}")
+                return
 
         if not ask:
-            await message.channel.send(embed=summary)
-            await message.channel.send(embed=list_embed)
+            list_embed = build_deck_list_embed(deck, cards_by_code, emojis)
+            await _post_deck(message.channel.send, summary, image_bytes,
+                             list_embed, deck_id)
             return
 
         view = DeckConfirmView(
+            deck=deck,
+            cards_by_code=cards_by_code,
+            emojis=emojis,
             summary=summary,
-            list_embed=list_embed,
+            deck_id=deck_id,
             requester_id=message.author.id,
             channel=message.channel,
         )

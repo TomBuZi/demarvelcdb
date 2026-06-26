@@ -17,7 +17,7 @@ Ein Discord-Bot, der Karten, Decks und Regeln rund um *Marvel Champions LCG* in 
 - **Deck-Anzeige**
   - `[[deck:12345]]` → Deck wird direkt im Kanal gepostet
   - Ein geposteter MarvelCDB-Deck-Link (`…/deck/view/12345`) → Bot fragt per Button nach, ob das Deck angezeigt werden soll
-  - Ausgabe: Übersicht (Held, Aspekt, Format, Kartenzahl) + vollständige Kartenliste nach Typ gruppiert, mit Aspekt-Emojis
+  - Ausgabe: Übersichts-Embed (Held, Aspekt, Format, Kartenzahl) + **Deck-Grafik** – der Held oben, darunter die Karten als Bilder, nach Typ gruppiert und mehrfach vorhandene Karten gefächert gestapelt (Fallback auf eine Textliste, falls die Grafik nicht erzeugt werden kann)
 - **Regel-Nachschlag** über `[(Begriff)]` aus dem deutschen Referenzhandbuch (v1.7)
 - **Karten-Cache** pro Bot-Session (kein wiederholtes API-Laden)
 
@@ -63,6 +63,7 @@ bot.py                  # Bot-Einstiegspunkt, Karten-Cache, Daten-Laden inkl. Ov
 cogs/marvel.py          # Discord-Cog: Trigger-Erkennung, Such-/Deck-/Regel-Logik, UI-Views
 card_formatter.py       # Embed-Formatierung und Suche für einzelne Karten
 deck_formatter.py       # Deck laden und als Übersichts-/Listen-Embed aufbereiten
+deck_image.py           # Deck als PNG-Grafik rendern (Pillow)
 rulebook_search.py      # Suche im Referenzhandbuch
 errata.json             # Errata-Patches (deutsche Felder)
 translations_local/     # Eigene DE-Übersetzungs-Overlays für Begegnungskarten

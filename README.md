@@ -1,19 +1,44 @@
 # demarvelcdb
 
-Ein Discord-Bot, der Karten aus dem deutschen [MarvelCDB](https://de.marvelcdb.com/) abruft und übersichtlich als Embed anzeigt.
+Ein Discord-Bot, der Karten, Decks und Regeln rund um *Marvel Champions LCG* in **deutscher Sprache** im Chat anzeigt. Datenbasis ist der deutsche [MarvelCDB](https://de.marvelcdb.com/), ergänzt um Errata und eigene Übersetzungs-Overlays für Begegnungskarten.
 
 ## Features
 
-- Kartensuche via `!de:<Kartenname>` direkt im Discord-Chat
-- Bei einem Treffer: sofortige Anzeige als formatiertes Embed
-- Bei mehreren Treffern (bis zu 25): interaktives Auswahlmenü
-- Bei zu vielen Treffern: Hinweis mit Beispielen zur Verfeinerung
-- Karten-Cache pro Bot-Session (kein wiederholtes API-Laden)
+- **Kartensuche** über `[[Kartenname]]` direkt im Chat
+  - Eindeutiger Treffer → sofortige Anzeige als formatiertes Embed
+  - Mehrere Treffer → interaktives Auswahlmenü (seitenweise, bis zu 20 pro Seite)
+  - Keine direkten Treffer → unscharfe Suche („ähnlichste Karten")
+  - Mehrere `[[…]]` in einer Nachricht werden gemeinsam aufgelöst
+- **Karten-Buttons** je nach Karte:
+  - **Sprache umschalten** (Deutsch ↔ englisches Original)
+  - **Errata anzeigen** (offizielle Korrekturen)
+  - **Karte umdrehen** bei mehrseitigen Karten
+  - **Buttons ausblenden**
+- **Deck-Anzeige**
+  - `[[deck:12345]]` → Deck wird direkt im Kanal gepostet
+  - Ein geposteter MarvelCDB-Deck-Link (`…/deck/view/12345`) → Bot fragt per Button nach, ob das Deck angezeigt werden soll
+  - Ausgabe: Übersicht (Held, Aspekt, Format, Kartenzahl) + vollständige Kartenliste nach Typ gruppiert, mit Aspekt-Emojis
+- **Regel-Nachschlag** über `[(Begriff)]` aus dem deutschen Referenzhandbuch (v1.7)
+- **Karten-Cache** pro Bot-Session (kein wiederholtes API-Laden)
+
+## Bedienung
+
+Im Discord-Channel:
+
+```
+[[Tigra]]                     → einzelne Karte
+[[Nick Fury]] [[Rat]]         → mehrere Karten auf einmal
+[[deck:38123]]                → Deck direkt anzeigen
+https://de.marvelcdb.com/deck/view/38123   → Deck nach Rückfrage anzeigen
+[(Bedrohung)]                 → Regel nachschlagen
+```
+
+Auswahlmenüs und Karten-Buttons sind jeweils nur für die suchende Person bedienbar (Timeout: 60–120 Sekunden).
 
 ## Voraussetzungen
 
 - Python 3.11+
-- Ein Discord-Bot-Token ([Discord Developer Portal](https://discord.com/developers/applications))
+- Ein Discord-Bot-Token ([Discord Developer Portal](https://discord.com/developers/applications)) mit aktiviertem **Message Content Intent**
 
 ## Installation
 
@@ -31,26 +56,20 @@ cp .env.example .env
 python bot.py
 ```
 
-## Verwendung
-
-Im Discord-Channel:
-
-```
-!de:Tigra
-!de:Nick Fury
-!de:Rat
-```
-
-Bei einem eindeutigen Treffer wird die Karte sofort angezeigt. Bei mehreren Treffern erscheint ein Dropdown-Menü zur Auswahl (nur für die suchende Person bedienbar, Timeout: 60 Sekunden).
-
 ## Projektstruktur
 
 ```
-bot.py            # Bot-Einstiegspunkt, Karten-Cache
-card_formatter.py # Embed-Formatierung für Karten
-cogs/marvel.py    # Discord-Cog mit Suchlogik und UI
+bot.py                  # Bot-Einstiegspunkt, Karten-Cache, Daten-Laden inkl. Overlays
+cogs/marvel.py          # Discord-Cog: Trigger-Erkennung, Such-/Deck-/Regel-Logik, UI-Views
+card_formatter.py       # Embed-Formatierung und Suche für einzelne Karten
+deck_formatter.py       # Deck laden und als Übersichts-/Listen-Embed aufbereiten
+rulebook_search.py      # Suche im Referenzhandbuch
+errata.json             # Errata-Patches (deutsche Felder)
+translations_local/     # Eigene DE-Übersetzungs-Overlays für Begegnungskarten
 ```
 
-## Datenquelle
+## Datenquellen
 
-Alle Kartendaten stammen von der öffentlichen API von [de.marvelcdb.com](https://de.marvelcdb.com/api/public/cards/).
+- **Spielerkarten:** öffentliche API von [de.marvelcdb.com](https://de.marvelcdb.com/api/public/cards/)
+- **Begegnungskarten:** englische Originale aus [zzorba/marvelsdb-json-data](https://github.com/zzorba/marvelsdb-json-data), überlagert mit deutschen Übersetzungen (GitHub + lokale Overlays in `translations_local/`)
+- **Regeln:** deutsches Referenzhandbuch v1.7 (Asmodee)

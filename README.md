@@ -15,8 +15,8 @@ Ein Discord-Bot, der Karten, Decks und Regeln rund um *Marvel Champions LCG* in 
   - **Karte umdrehen** bei mehrseitigen Karten
   - **Buttons ausblenden**
 - **Deck-Anzeige**
-  - `[[deck:12345]]` → Deck wird direkt im Kanal gepostet
-  - Ein geposteter MarvelCDB-Deck-Link (`…/deck/view/12345`) → Bot fragt per Button nach, ob das Deck angezeigt werden soll
+  - `[[deck:12345]]` oder ein geposteter MarvelCDB-Deck-Link (`…/deck/view/12345`) → Bot fragt per Button nach, wie bzw. ob das Deck angezeigt werden soll
+  - Schalter vor dem Erstellen: **Heldenset** an/aus (Signaturkarten des Helden im Raster; Standard: aus) und **Sprache** Deutsch/Englisch (englische Bilder von marvelcdb.com; fehlt eins, zeichnet die Grafik einen Platzhalter)
   - Ausgabe: Übersichts-Embed (Held, Aspekt, Format, Kartenzahl) + **Deck-Grafik** – der Held oben, darunter die Karten als Bilder, nach Typ gruppiert und mehrfach vorhandene Karten gefächert gestapelt (Fallback auf eine Textliste, falls die Grafik nicht erzeugt werden kann)
 - **Regel-Nachschlag** über `[(Begriff)]` aus dem deutschen Referenzhandbuch (v1.7)
 - **Karten-Cache** pro Bot-Session (kein wiederholtes API-Laden)
@@ -28,7 +28,7 @@ Im Discord-Channel:
 ```
 [[Tigra]]                     → einzelne Karte
 [[Nick Fury]] [[Rat]]         → mehrere Karten auf einmal
-[[deck:38123]]                → Deck direkt anzeigen
+[[deck:38123]]                → Deck anzeigen (Schalter + „Erstellen“)
 https://de.marvelcdb.com/deck/view/38123   → Deck nach Rückfrage anzeigen
 [(Bedrohung)]                 → Regel nachschlagen
 ```

@@ -4,7 +4,10 @@ import asyncio
 import aiohttp
 import discord
 from discord.ext import commands
-from card_formatter import build_embed, TYPE_LABELS, search_cards
+from card_formatter import (
+    build_embed, TYPE_LABELS, search_cards,
+    DE_FIELDS as _DE_FIELDS, english_card as _english_card,
+)
 from deck_formatter import fetch_deck, build_deck_summary_embed, build_deck_list_embed, index_cards
 from deck_image import render_deck_image
 from rulebook_search import search_rules
@@ -19,7 +22,6 @@ RULE_COLOR = 0x8B0000
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=20)
 
 
-_DE_FIELDS = ("name", "text", "traits", "flavor", "subname")
 
 # Mehrseitige Karten haben Codes wie `45062a` / `45062b` (manche `…c`/`…d`).
 # Wir erkennen sie an einem Buchstaben-Suffix nach den Ziffern.
@@ -72,20 +74,6 @@ def _has_german_overlay(card: dict) -> bool:
         if real != (card.get(field) or ""):
             return True
     return False
-
-
-def _english_card(card: dict) -> dict:
-    """Liefert eine Kopie der Karte mit den englischen Originalwerten aus
-    `real_*` zurückgespielt. Errata wird verworfen, weil unser Errata-Dict
-    deutsche Strings patcht — auf einer englischen Karte würden die Mischmasch
-    erzeugen."""
-    en = dict(card)
-    for field in _DE_FIELDS:
-        real = card.get(f"real_{field}")
-        if real is not None:
-            en[field] = real
-    en["has_errata"] = False
-    return en
 
 
 RULEBOOK_URL = "https://asmodee-resources.azureedge.net/media/germanyprod/Regeln/marvel-champions-lcg-4015566029613-referenzhandbuch-v1-7de.pdf"
@@ -332,13 +320,18 @@ async def _post_deck(send, summary, image_bytes, list_embed, deck_id) -> None:
 
 
 class DeckConfirmView(discord.ui.View):
-    """Im Kanal angezeigte Bestätigung, ob ein per Link erkanntes Deck
-    gepostet werden soll. Sichtbar für alle, Buttons nur für den Linker.
-    „Ja" → Grafik wird erst jetzt gerendert und gepostet. „Nein" → Prompt
-    wird gelöscht. Timeout → nur Buttons verschwinden.
+    """Rückfrage vor der Deck-Grafik – für gepostete Deck-Links (`ask=True`)
+    und für `[[deck:…]]` (`ask=False`). Sichtbar für alle, Buttons nur für
+    die Person, die das Deck angefragt hat.
 
-    Die (teure) Grafik wird bewusst NICHT vorab erzeugt, sondern erst nach
-    „Ja" – so wird nichts gerechnet, wenn keine Anzeige gewünscht ist."""
+    Zwei Schalter legen fest, wie die Grafik aussieht:
+    - „Heldenset: aus/an" – Signaturkarten des Helden im Raster (Standard: aus)
+    - „Sprache: Deutsch/Englisch" – Kartenbilder und Beschriftung
+
+    „Ja, anzeigen"/„Erstellen" → Grafik wird erst jetzt gerendert und gepostet.
+    „Nein"/„Abbrechen" → Prompt wird gelöscht. Timeout → nur Buttons
+    verschwinden. Die (teure) Grafik wird bewusst NICHT vorab erzeugt – so wird
+    nichts gerechnet, wenn keine Anzeige gewünscht ist."""
 
     def __init__(
         self,
@@ -349,6 +342,9 @@ class DeckConfirmView(discord.ui.View):
         deck_id: str,
         requester_id: int,
         channel: discord.abc.Messageable,
+        *,
+        ask: bool,
+        get_en_images,
     ):
         super().__init__(timeout=300)
         self.deck          = deck
@@ -358,31 +354,73 @@ class DeckConfirmView(discord.ui.View):
         self.deck_id       = deck_id
         self.requester_id  = requester_id
         self.channel       = channel
+        self.ask           = ask
+        self.get_en_images = get_en_images   # async () -> dict, lädt bei Bedarf
         self.message: discord.Message | None = None
 
-        yes = discord.ui.Button(label="Ja, anzeigen", style=discord.ButtonStyle.success)
+        self.include_hero_set = False
+        self.lang = "de"
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        """Buttons passend zum aktuellen Schalter-Zustand neu aufbauen."""
+        self.clear_items()
+
+        hero_set = discord.ui.Button(
+            label=f"Heldenset: {'an' if self.include_hero_set else 'aus'}",
+            style=discord.ButtonStyle.secondary, row=0,
+        )
+        hero_set.callback = self._toggle_hero_set
+        self.add_item(hero_set)
+
+        lang = discord.ui.Button(
+            label=f"Sprache: {'Englisch' if self.lang == 'en' else 'Deutsch'}",
+            style=discord.ButtonStyle.secondary, row=0,
+        )
+        lang.callback = self._toggle_lang
+        self.add_item(lang)
+
+        yes = discord.ui.Button(label="Ja, anzeigen" if self.ask else "Erstellen",
+                                style=discord.ButtonStyle.success, row=1)
         yes.callback = self._yes
         self.add_item(yes)
 
-        no = discord.ui.Button(label="Nein", style=discord.ButtonStyle.danger)
+        no = discord.ui.Button(label="Nein" if self.ask else "Abbrechen",
+                               style=discord.ButtonStyle.danger, row=1)
         no.callback = self._no
         self.add_item(no)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message(
-                "Nur die Person, die den Link gepostet hat, darf entscheiden.",
+                "Nur die Person, die das Deck angefragt hat, darf entscheiden.",
                 ephemeral=True,
             )
             return False
         return True
 
+    async def _toggle_hero_set(self, interaction: discord.Interaction):
+        self.include_hero_set = not self.include_hero_set
+        self._rebuild()
+        await interaction.response.edit_message(view=self)
+
+    async def _toggle_lang(self, interaction: discord.Interaction):
+        self.lang = "en" if self.lang == "de" else "de"
+        self._rebuild()
+        await interaction.response.edit_message(view=self)
+
     async def _yes(self, interaction: discord.Interaction):
         await interaction.response.edit_message(
             content="✓ Deck wird erzeugt …", embed=None, view=None,
         )
+        en_images = await self.get_en_images() if self.lang == "en" else None
         async with new_session(HTTP_TIMEOUT) as session:
-            image_bytes = await render_deck_image(self.deck, self.cards_by_code, session)
+            image_bytes = await render_deck_image(
+                self.deck, self.cards_by_code, session,
+                include_hero_set=self.include_hero_set,
+                lang=self.lang,
+                en_images=en_images,
+            )
         list_embed = build_deck_list_embed(self.deck, self.cards_by_code, self.emojis)
         await _post_deck(self.channel.send, self.summary, image_bytes,
                          list_embed, self.deck_id)
@@ -647,10 +685,11 @@ class Marvel(commands.Cog):
 
     async def _handle_deck(self, message: discord.Message, deck_id: str, *,
                            ask: bool, kind: str | None = None):
-        """`ask=False` (Bracket-Form): Deck direkt im Kanal posten.
-        `ask=True` (marvelcdb-Link): User per DM fragen, ob das Deck im Kanal
-        angezeigt werden soll. `kind` ('deck'/'decklist') stammt aus der URL und
-        wählt den passenden API-Endpoint."""
+        """Lädt das Deck und postet eine Rückfrage mit Schaltern (Heldenset,
+        Sprache); die Grafik entsteht erst nach Bestätigung (`DeckConfirmView`).
+        `ask=True` (geposteter marvelcdb-Link): „Soll … angezeigt werden?" mit
+        Ja/Nein. `ask=False` (`[[deck:…]]`): Erstellen/Abbrechen. `kind`
+        ('deck'/'decklist') stammt aus der URL und wählt den API-Endpoint."""
         async with message.channel.typing():
             try:
                 cards = await self.bot.get_de_cards()
@@ -669,13 +708,6 @@ class Marvel(commands.Cog):
                     cards_by_code = index_cards(cards)
                     emojis = self._custom_emojis()
                     summary = build_deck_summary_embed(deck, emojis, cards_by_code)
-                    # Direktanzeige (Bracket-Form): gleich rendern, Session ist offen.
-                    # Rückfrage-Form (Link): erst nach „Ja" rendern (im View),
-                    # damit nichts gerechnet wird, wenn niemand das Deck sehen will.
-                    image_bytes = (
-                        await render_deck_image(deck, cards_by_code, session)
-                        if not ask else None
-                    )
             except (asyncio.TimeoutError, aiohttp.ClientError):
                 await message.channel.send(
                     f"marvelcdb antwortet gerade nicht – Deck {deck_id} konnte "
@@ -686,12 +718,6 @@ class Marvel(commands.Cog):
                 await message.channel.send(f"Fehler beim Laden des Decks {deck_id}: {e}")
                 return
 
-        if not ask:
-            list_embed = build_deck_list_embed(deck, cards_by_code, emojis)
-            await _post_deck(message.channel.send, summary, image_bytes,
-                             list_embed, deck_id)
-            return
-
         view = DeckConfirmView(
             deck=deck,
             cards_by_code=cards_by_code,
@@ -700,12 +726,17 @@ class Marvel(commands.Cog):
             deck_id=deck_id,
             requester_id=message.author.id,
             channel=message.channel,
+            ask=ask,
+            get_en_images=self.bot.get_en_images,
         )
         deck_name = deck.get("name") or "Deck"
-        prompt = (
-            f"{message.author.mention} Soll das verlinkte Deck (**{deck_name}**) "
-            f"im Kanal angezeigt werden?"
-        )
+        if ask:
+            prompt = (
+                f"{message.author.mention} Soll das verlinkte Deck (**{deck_name}**) "
+                f"im Kanal angezeigt werden?"
+            )
+        else:
+            prompt = f"{message.author.mention} Deck **{deck_name}** – wie soll die Grafik aussehen?"
         view.message = await message.channel.send(prompt, view=view)
 
     async def _handle_single(self, message: discord.Message, cards: list, query: str):

@@ -128,6 +128,24 @@ IMAGE_BASE = "https://mc.yl.gs"
 SOURCE_FOOTER = "Powered by mc.yl.gs"
 
 
+# Felder mit deutscher Übersetzung; das englische Original steht in `real_<feld>`.
+DE_FIELDS = ("name", "text", "traits", "flavor", "subname")
+
+
+def english_card(card: dict) -> dict:
+    """Liefert eine Kopie der Karte mit den englischen Originalwerten aus
+    `real_*` zurückgespielt. Errata wird verworfen, weil unser Errata-Dict
+    deutsche Strings patcht — auf einer englischen Karte würden die Mischmasch
+    erzeugen."""
+    en = dict(card)
+    for field in DE_FIELDS:
+        real = card.get(f"real_{field}")
+        if real is not None:
+            en[field] = real
+    en["has_errata"] = False
+    return en
+
+
 def card_image_url(card: dict) -> str | None:
     """Absolute Bild-URL einer Karte. `image_url` trägt einen `?v=`-Zusatz,
     der sich nur ändert, wenn das Bild ausgetauscht wird – dadurch bleiben

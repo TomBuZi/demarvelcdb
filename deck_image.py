@@ -3,7 +3,8 @@
 Portiert aus dem Stand-alone-Tool `marvelcdb_deckpic`, hier aber an den Bot
 angepasst:
 
-- Bilder kommen aus dem deutschen MarvelCDB (`de.marvelcdb.com`).
+- Deutsche Bilder kommen von mc.yl.gs, englische von marvelcdb.com.
+- Optionen: Heldenset-Karten ein-/ausblenden, Deutsch/Englisch.
 - Die Kartendaten werden NICHT erneut geladen, sondern aus dem vorhandenen
   Karten-Cache des Bots (`cards_by_code`) gezogen.
 - Bild-Downloads laufen asynchron über die bestehende aiohttp-Session; das
@@ -28,14 +29,18 @@ except ImportError:  # Pillow nicht installiert (z. B. fehlt im Deploy)
     Image = ImageDraw = ImageFont = None  # type: ignore
     _PIL_OK = False
 
-from card_formatter import TYPE_LABELS, card_image_url
+from card_formatter import TYPE_LABELS, TYPE_LABELS_EN, card_image_url, english_card
 from deck_formatter import deck_card_count
 
 log = logging.getLogger(__name__)
 
-# Kartenbilder (deutsch, WebP) kommen von mc.yl.gs. Eigener Cache-Ordner, damit
+# Deutsche Kartenbilder (WebP) kommen von mc.yl.gs. Eigener Cache-Ordner, damit
 # keine alten marvelcdb-PNGs aus `cache/img` weiterverwendet werden.
 CACHE_DIR = Path(__file__).parent / "cache" / "img-yl"
+# Englische Kartenbilder kommen von marvelcdb.com (mc.yl.gs hat nur deutsche).
+CACHE_DIR_EN = Path(__file__).parent / "cache" / "img-en"
+EN_CARDS_API_URL = "https://marvelcdb.com/api/public/cards/"
+EN_IMAGE_BASE = "https://marvelcdb.com"
 
 # Gebündelte Schriften (DejaVu, frei weiterverteilbar) als garantierter
 # Fallback. Auf dem Deploy-Server (Linux) sind weder Segoe noch Arial
@@ -85,6 +90,14 @@ TYPE_HEADERS = {
     "resource":           "Ressourcen",
     "player_side_scheme": "Nebenpläne",
 }
+TYPE_HEADERS_EN = {
+    "ally":               "Allies",
+    "event":              "Events",
+    "support":            "Supports",
+    "upgrade":            "Upgrades",
+    "resource":           "Resources",
+    "player_side_scheme": "Side Schemes",
+}
 
 # Karten, die im Querformat gedruckt sind (Bild ist breiter als hoch).
 LANDSCAPE_TYPES = {"player_side_scheme", "side_scheme", "main_scheme"}
@@ -107,6 +120,13 @@ _ASPECT_LABELS_DE = {
     "leadership": "Führung",
     "protection": "Schutz",
     "basic":      "Basis",
+}
+_ASPECT_LABELS_EN = {
+    "aggression": "Aggression",
+    "justice":    "Justice",
+    "leadership": "Leadership",
+    "protection": "Protection",
+    "basic":      "Basic",
 }
 
 # Ressourcen: Feldname -> (Buchstabe, Farbe)
@@ -132,20 +152,46 @@ FACTION_COLORS = {
 # Bild-Beschaffung (async)
 # --------------------------------------------------------------------------- #
 
-def _cache_path(code: str) -> Path:
+def _cache_path(code: str, lang: str = "de") -> Path:
+    if lang == "en":
+        return CACHE_DIR_EN / f"{code}.img"   # PNG oder JPG – Pillow erkennt's
     return CACHE_DIR / f"{code}.webp"
 
 
-async def _ensure_images(session, items: list[tuple[str, str | None]]) -> None:
+async def load_en_images(session) -> dict[str, str]:
+    """Code → absolute URL des englischen Kartenbilds (marvelcdb.com).
+    Ein Request auf die englische MarvelCDB-API; Spielerkarten genügen, weil
+    Decks nur aus Spielerkarten bestehen. Fehler → leeres Dict (die Grafik
+    zeichnet dann Platzhalter)."""
+    try:
+        async with session.get(EN_CARDS_API_URL) as resp:
+            resp.raise_for_status()
+            cards = await resp.json(content_type=None)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Englische Kartenbilder nicht ladbar: %s", e)
+        return {}
+    return {c["code"]: EN_IMAGE_BASE + c["imagesrc"] for c in cards if c.get("imagesrc")}
+
+
+def en_image_url(card: dict, en_images: dict[str, str]) -> str | None:
+    """Englisches Bild einer Karte. Fällt auf den MarvelCDB-Code (bei
+    abweichender Codierung) und auf die Originalkarte (bei Nachdrucken) zurück."""
+    for key in (card.get("code"), card.get("marvelcdb_code"), card.get("duplicate_of_code")):
+        if key and key in en_images:
+            return en_images[key]
+    return None
+
+
+async def _ensure_images(session, items: list[tuple[str, str | None]], lang: str = "de") -> None:
     """Lädt fehlende Kartenbilder in den Disk-Cache. Jedes Bild wird nur
-    einmal geladen; max. 4 Downloads parallel, um mc.yl.gs zu schonen."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    einmal geladen; max. 4 Downloads parallel, um die Server zu schonen."""
+    (CACHE_DIR_EN if lang == "en" else CACHE_DIR).mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(4)
 
     async def one(code: str, url: str | None):
         if not url:
             return
-        path = _cache_path(code)
+        path = _cache_path(code, lang)
         if path.exists():
             return
         async with sem:
@@ -165,11 +211,13 @@ async def _ensure_images(session, items: list[tuple[str, str | None]]) -> None:
 # Kartenauswahl / Gruppierung
 # --------------------------------------------------------------------------- #
 
-def filter_cards(slots: dict, db: dict) -> list[tuple[dict, int]]:
-    """Liefert (card, qty) aller Deckkarten fürs Raster – inkl. der Karten des
-    Heldensets (Signaturkarten). Die Identitätskarten (Held/Alter Ego) selbst
-    stehen nicht in den Slots und werden separat im Kopfblock gezeigt; zur
-    Sicherheit werden ihre Typen hier trotzdem ausgeschlossen."""
+def filter_cards(slots: dict, db: dict, hide_set: str | None = None) -> list[tuple[dict, int]]:
+    """Liefert (card, qty) der Deckkarten fürs Raster. Mit `hide_set` (dem
+    `card_set_code` des Helden) werden die Karten des Heldensets
+    (Signaturkarten) weggelassen, sonst sind sie dabei. Die Identitätskarten
+    (Held/Alter Ego) selbst stehen nicht in den Slots und werden separat im
+    Kopfblock gezeigt; zur Sicherheit werden ihre Typen hier trotzdem
+    ausgeschlossen."""
     result = []
     for code, qty in slots.items():
         card = db.get(code)
@@ -177,8 +225,21 @@ def filter_cards(slots: dict, db: dict) -> list[tuple[dict, int]]:
             continue
         if card.get("type_code") in ("hero", "alter_ego"):
             continue  # gehört in den Identitäts-Kopfblock, nicht ins Raster
+        if hide_set and card.get("card_set_code") == hide_set:
+            continue  # Signaturkarte des Helden, ausgeblendet
         result.append((card, qty))
     return result
+
+
+def _localize(card: dict, lang: str) -> dict:
+    """Englische Variante einer Karte für die Grafik (Name, Text, Merkmale aus
+    `real_*`, Typbezeichnung englisch). Der Code bleibt gleich."""
+    if lang != "en":
+        return card
+    en = english_card(card)
+    tc = en.get("type_code", "")
+    en["type_name"] = TYPE_LABELS_EN.get(tc) or en.get("type_name", "")
+    return en
 
 
 def identity_cards(hero_card: dict, db: dict) -> list[dict]:
@@ -405,7 +466,7 @@ def _fit_font(draw, text, max_w, start, minimum, italic=False):
 # Platzhalterkarte (wenn kein Bild verfügbar)
 # --------------------------------------------------------------------------- #
 
-def _generate_placeholder(card, w, h):
+def _generate_placeholder(card, w, h, lang="de"):
     fc = card.get("faction_code", "basic")
     main, dark = FACTION_COLORS.get(fc, FACTION_COLORS["basic"])
     img = Image.new("RGB", (w, h), main)
@@ -478,7 +539,7 @@ def _generate_placeholder(card, w, h):
                    letter, font=rf, fill=(245, 245, 245))
             rx += chip + max(3, chip // 5)
 
-    hint = "kein Bild"
+    hint = "no image" if lang == "en" else "kein Bild"
     hf = _font(int(w * 0.042))
     hb = d.textbbox((0, 0), hint, font=hf)
     d.text((w - pad - (hb[2] - hb[0]), footer_y + chip - (hb[3] - hb[1]) - hb[1]),
@@ -486,15 +547,15 @@ def _generate_placeholder(card, w, h):
     return img
 
 
-def _load_card_img(code, w, h, card=None):
-    path = _cache_path(code)
+def _load_card_img(code, w, h, card=None, lang="de"):
+    path = _cache_path(code, lang)
     if path.exists():
         try:
             return Image.open(path).convert("RGB").resize((w, h), Image.LANCZOS)
         except Exception:  # noqa: BLE001
             pass
     if card is not None:
-        return _generate_placeholder(card, w, h)
+        return _generate_placeholder(card, w, h, lang)
     return Image.new("RGB", (w, h), (60, 60, 66))
 
 
@@ -605,7 +666,7 @@ def _plan_layout(sections, hero_h, macro_cols):
 # Rendern (synchron, im Thread auszuführen)
 # --------------------------------------------------------------------------- #
 
-def _render(deck, hero_card, ids, cards, deck_size) -> bytes:
+def _render(deck, hero_card, ids, cards, deck_size, lang="de", set_hidden=False) -> bytes:
     title_font = _font(round(28 * SCALE))
     section_font = _font(round(21 * SCALE))
     info_font = _font(round(17 * SCALE))
@@ -615,10 +676,10 @@ def _render(deck, hero_card, ids, cards, deck_size) -> bytes:
         code = card["code"]
         if code not in card_imgs:
             cw, ch = _card_size(card.get("type_code", ""))
-            card_imgs[code] = _load_card_img(code, cw, ch, card)
+            card_imgs[code] = _load_card_img(code, cw, ch, card, lang)
 
     # Identitätskarten (Held, ggf. 2. Heldenform, Alter Ego) im Kopfblock
-    ident_imgs = [_load_card_img(c["code"], IDENT_W, IDENT_H, c) for c in ids]
+    ident_imgs = [_load_card_img(c["code"], IDENT_W, IDENT_H, c, lang) for c in ids]
 
     grouped = group_sort(cards)
 
@@ -628,7 +689,10 @@ def _render(deck, hero_card, ids, cards, deck_size) -> bytes:
         tc = card.get("type_code", "")
         if tc != current_type:
             current_type = tc
-            label = TYPE_HEADERS.get(tc) or TYPE_LABELS.get(tc) or (tc.capitalize() or "Sonstige")
+            if lang == "en":
+                label = TYPE_HEADERS_EN.get(tc) or TYPE_LABELS_EN.get(tc) or (tc.capitalize() or "Other")
+            else:
+                label = TYPE_HEADERS.get(tc) or TYPE_LABELS.get(tc) or (tc.capitalize() or "Sonstige")
             cw, ch = _card_size(tc)
             sections.append((label, [], cw, ch))
         sections[-1][1].append((card, qty))
@@ -640,10 +704,22 @@ def _render(deck, hero_card, ids, cards, deck_size) -> bytes:
         pass
 
     # Kopftext des Identitätsblocks (Deckname, Held·Aspekt, Deck-ID·Kartenzahl)
-    sub = deck.get("hero_name") or hero_card.get("name", "")
+    # Deckname: frei vergeben, bleibt. Heldenname: auf Englisch aus der Karte
+    # (`hero_card` ist dann bereits lokalisiert), sonst wie von marvelcdb.
+    if lang == "en":
+        sub = hero_card.get("name", "") or deck.get("hero_name", "")
+        aspect_labels = _ASPECT_LABELS_EN
+        info = f"Deck {deck.get('id', '')}  ·  {deck_size} cards"
+        if set_hidden:
+            info += "  ·  without hero set"
+    else:
+        sub = deck.get("hero_name") or hero_card.get("name", "")
+        aspect_labels = _ASPECT_LABELS_DE
+        info = f"Deck {deck.get('id', '')}  ·  {deck_size} Karten"
+        if set_hidden:
+            info += "  ·  ohne Heldenset"
     if aspect:
-        sub += f"  ·  {_ASPECT_LABELS_DE.get(aspect, aspect.capitalize())}"
-    info = f"Deck {deck.get('id', '')}  ·  {deck_size} Karten"
+        sub += f"  ·  {aspect_labels.get(aspect, aspect.capitalize())}"
     header_lines = (
         (title_font, deck.get("name", ""), FG, round(36 * SCALE), round(6 * SCALE)),
         (section_font, sub, (190, 190, 198), round(27 * SCALE), round(6 * SCALE)),
@@ -732,8 +808,21 @@ def _render(deck, hero_card, ids, cards, deck_size) -> bytes:
 # Öffentlicher Einstiegspunkt
 # --------------------------------------------------------------------------- #
 
-async def render_deck_image(deck: dict, cards_by_code: dict, session) -> bytes | None:
+async def render_deck_image(
+    deck: dict,
+    cards_by_code: dict,
+    session,
+    *,
+    include_hero_set: bool = False,
+    lang: str = "de",
+    en_images: dict[str, str] | None = None,
+) -> bytes | None:
     """Erzeugt die Deck-Grafik als PNG-Bytes oder `None` bei Fehler.
+
+    `include_hero_set`: Signaturkarten des Helden mit ins Raster nehmen
+    (Standard: nein – Held und Alter Ego stehen ohnehin im Kopfblock).
+    `lang`: "de" (Bilder von mc.yl.gs) oder "en" (Bilder von marvelcdb.com,
+    dafür `en_images` aus `load_en_images`; Beschriftungen englisch).
 
     Ohne installiertes Pillow wird `None` zurückgegeben; der Aufrufer fällt
     dann auf die Text-Kartenliste zurück."""
@@ -746,21 +835,34 @@ async def render_deck_image(deck: dict, cards_by_code: dict, session) -> bytes |
             log.warning("Held %s nicht im Karten-Cache – keine Grafik.", hero_code)
             return None
 
-        cards = filter_cards(deck.get("slots") or {}, cards_by_code)
+        hide_set = None if include_hero_set else hero_card.get("card_set_code")
+        cards = filter_cards(deck.get("slots") or {}, cards_by_code, hide_set)
         if not cards:
             return None
 
         ids = identity_cards(hero_card, cards_by_code)
-        needed = [(c["code"], card_image_url(c)) for c in ids]
+
+        if lang == "en":
+            def image_url(c):
+                return en_image_url(c, en_images or {})
+        else:
+            image_url = card_image_url
+        needed = [(c["code"], image_url(c)) for c in ids]
         seen = {c["code"] for c in ids}
         for card, _ in cards:
             if card["code"] not in seen:
                 seen.add(card["code"])
-                needed.append((card["code"], card_image_url(card)))
+                needed.append((card["code"], image_url(card)))
 
-        await _ensure_images(session, needed)
+        await _ensure_images(session, needed, lang)
         deck_size = deck_card_count(deck, cards_by_code)
-        return await asyncio.to_thread(_render, deck, hero_card, ids, cards, deck_size)
+
+        # Beschriftung/Platzhalter/Sortierung in der gewählten Sprache
+        hero_card = _localize(hero_card, lang)
+        ids = [_localize(c, lang) for c in ids]
+        cards = [(_localize(c, lang), qty) for c, qty in cards]
+        return await asyncio.to_thread(_render, deck, hero_card, ids, cards, deck_size,
+                                       lang, bool(hide_set))
     except Exception as e:  # noqa: BLE001
         log.warning("Deck-Grafik fehlgeschlagen: %s", e)
         return None

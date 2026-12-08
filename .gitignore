@@ -10,3 +10,5 @@ Error.txt
 Procfile
 runtime.txt
 missing_translations.txt
+deck_*.png
+deck_*.jpg

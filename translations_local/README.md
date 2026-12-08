@@ -1,5 +1,10 @@
 # Lokale Übersetzungen (Overlay)
 
+> **Hinweis:** Der Bot lädt diese Dateien nicht mehr. Seit der Umstellung auf
+> [mc.yl.gs](https://mc.yl.gs/) kommen alle Begegnungskarten bereits auf Deutsch
+> aus dessen API. Die Dateien bleiben als Referenz, z. B. für Korrekturmeldungen
+> an mc.yl.gs. Der Abschnitt zu `bot.py` unten beschreibt den alten Stand.
+
 Dieser Ordner enthält deutsche Übersetzungen für Encounter-Karten, die in
 `zzorba/marvelsdb-json-data` (noch) fehlen oder lokal korrigiert werden sollen.
 

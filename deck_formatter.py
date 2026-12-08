@@ -5,16 +5,34 @@ und – auf Wunsch ephemer aufklappbar – die volle Karten-Liste,
 gruppiert nach Typ, alphabetisch mit Anzahl und Aspekt-Emoji.
 """
 import json
+import asyncio
 import discord
 import aiohttp
 
-from card_formatter import FACTION_COLORS, TYPE_LABELS
+from card_formatter import FACTION_COLORS, SOURCE_FOOTER, TYPE_LABELS
 
 DECK_API_URL = "https://de.marvelcdb.com/api/public/deck/{deck_id}"
 DECK_VIEW_URL = "https://de.marvelcdb.com/deck/view/{deck_id}"
 DECKLIST_API_URL = "https://de.marvelcdb.com/api/public/decklist/{deck_id}"
 DECKLIST_VIEW_URL = "https://de.marvelcdb.com/decklist/view/{deck_id}"
+# Nur Fallback: Karten aus der Datenbank bringen ihre eigene `url` mit.
 CARD_VIEW_URL = "https://de.marvelcdb.com/card/{code}"
+
+
+def index_cards(cards: list[dict]) -> dict[str, dict]:
+    """Code → Karte, dazu Alias-Einträge für abweichende MarvelCDB-Codes.
+
+    Die Decks kommen von MarvelCDB, die Karten von mc.yl.gs. Wo mc.yl.gs eine
+    Karte anders codiert (z. B. `26002` → `26002a`/`26002b`), steht der
+    MarvelCDB-Code in `marvelcdb_code`. Sortiert nach Code und mit
+    `setdefault`, damit bei gesplitteten Karten die A-Seite gewinnt und echte
+    Codes nie von einem Alias überschrieben werden."""
+    by_code = {c["code"]: c for c in cards}
+    for card in sorted(cards, key=lambda c: c["code"]):
+        alias = card.get("marvelcdb_code")
+        if alias:
+            by_code.setdefault(alias, card)
+    return by_code
 
 _TYPE_ORDER = ("hero", "alter_ego", "ally", "event", "support", "upgrade", "resource")
 
@@ -59,17 +77,28 @@ async def fetch_deck(
     gültiges JSON mit `slots` geprüft, statt nur den Status auszuwerten."""
     order = ("deck", "decklist") if kind == "deck" else ("decklist", "deck")
     apis = {"deck": DECK_API_URL, "decklist": DECKLIST_API_URL}
+    network_error: Exception | None = None
     for k in order:
         try:
             async with session.get(apis[k].format(deck_id=deck_id)) as resp:
                 if resp.status != 200:
                     continue
                 data = await resp.json(content_type=None)
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            # marvelcdb langsam/down – merken und ggf. weiterreichen
+            network_error = e
+            continue
         except Exception:
+            # z. B. ungültiges JSON (leerer/HTML-Body) → als "nicht gefunden"
             continue
         if isinstance(data, dict) and data.get("slots"):
             data["_kind"] = k
             return data
+    # Kein gültiges Deck. Lag es an Netzwerk-/Timeout-Fehlern, den Fehler
+    # hochreichen, damit der Aufrufer "nicht erreichbar" statt "nicht gefunden"
+    # meldet.
+    if network_error is not None:
+        raise network_error
     return None
 
 
@@ -148,11 +177,13 @@ def build_deck_summary_embed(deck: dict, custom_emojis: dict,
         view_tmpl = DECKLIST_VIEW_URL if deck.get("_kind") == "decklist" else DECK_VIEW_URL
         desc_parts.append(f"[Auf marvelcdb öffnen]({view_tmpl.format(deck_id=deck_id)})")
 
-    return discord.Embed(
+    embed = discord.Embed(
         title=deck_name,
         description="\n".join(desc_parts),
         color=_aspect_color(deck),
     )
+    embed.set_footer(text=SOURCE_FOOTER)
+    return embed
 
 
 def build_deck_list_embed(deck: dict, cards_by_code: dict, custom_emojis: dict) -> discord.Embed:
@@ -210,6 +241,7 @@ def build_deck_list_embed(deck: dict, cards_by_code: dict, custom_emojis: dict) 
     footer_bits = [f"{deck_card_count(deck, cards_by_code)} Karten"]
     if deck_id is not None:
         footer_bits.append(f"Deck-ID {deck_id}")
+    footer_bits.append(SOURCE_FOOTER)
     embed.set_footer(text=" • ".join(footer_bits))
 
     return embed

@@ -5,12 +5,18 @@ import aiohttp
 import discord
 from discord.ext import commands
 from card_formatter import build_embed, TYPE_LABELS, search_cards
-from deck_formatter import fetch_deck, build_deck_summary_embed, build_deck_list_embed
+from deck_formatter import fetch_deck, build_deck_summary_embed, build_deck_list_embed, index_cards
 from deck_image import render_deck_image
 from rulebook_search import search_rules
+from http_client import new_session
 
 PAGE_SIZE = 20
 RULE_COLOR = 0x8B0000
+
+# Timeout pro HTTP-Anfrage (Decks von marvelcdb, Bilder von mc.yl.gs). Ohne
+# das hängt der Bot, wenn ein Server langsam/down ist (kein impliziter
+# aiohttp-Timeout).
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=20)
 
 
 _DE_FIELDS = ("name", "text", "traits", "flavor", "subname")
@@ -55,10 +61,10 @@ def _apply_errata(card: dict, errata: dict) -> dict:
 
 def _has_german_overlay(card: dict) -> bool:
     """True, wenn auf diese Karte ein deutsches Overlay angewendet wurde —
-    erkannt daran, dass mindestens ein `real_<field>` (vom `bot.py`-Loader
-    gesichert) sich vom aktuellen Feld unterscheidet. Spielerkarten von der
-    de.marvelcdb-API haben keine `real_*`-Felder und liefern hier `False`,
-    weil dort keine Englisch-Variante zum Wechseln vorhanden ist."""
+    erkannt daran, dass mindestens ein `real_<field>` (englisches Original aus
+    der mc.yl.gs-API) sich vom aktuellen Feld unterscheidet. Karten ohne
+    `real_*`-Felder oder mit identischem Text liefern `False` – dort gibt es
+    keine Englisch-Variante zum Wechseln."""
     for field in _DE_FIELDS:
         real = card.get(f"real_{field}")
         if real is None:
@@ -155,8 +161,9 @@ def _card_description(card: dict) -> str:
     faction    = card.get("faction_name", "")
     pack       = card.get("pack_name", "")
     parts = [type_label]
-    if faction and faction.lower() not in ("hero", "villain", "encounter",
-                                           card.get("type_code", "")):
+    if (faction and card.get("faction_code") != "encounter"
+            and faction.lower() not in ("hero", "villain", "encounter",
+                                        card.get("type_code", ""))):
         parts.append(faction)
     if pack:
         parts.append(pack)
@@ -311,7 +318,7 @@ class CardView(discord.ui.View):
 
 
 def _deck_file(image_bytes: bytes, deck_id) -> discord.File:
-    return discord.File(io.BytesIO(image_bytes), filename=f"deck_{deck_id}.png")
+    return discord.File(io.BytesIO(image_bytes), filename=f"deck_{deck_id}.jpg")
 
 
 async def _post_deck(send, summary, image_bytes, list_embed, deck_id) -> None:
@@ -374,7 +381,7 @@ class DeckConfirmView(discord.ui.View):
         await interaction.response.edit_message(
             content="✓ Deck wird erzeugt …", embed=None, view=None,
         )
-        async with aiohttp.ClientSession() as session:
+        async with new_session(HTTP_TIMEOUT) as session:
             image_bytes = await render_deck_image(self.deck, self.cards_by_code, session)
         list_embed = build_deck_list_embed(self.deck, self.cards_by_code, self.emojis)
         await _post_deck(self.channel.send, self.summary, image_bytes,
@@ -652,14 +659,14 @@ class Marvel(commands.Cog):
                 return
 
             try:
-                async with aiohttp.ClientSession() as session:
+                async with new_session(HTTP_TIMEOUT) as session:
                     deck = await fetch_deck(session, deck_id, kind)
                     if deck is None:
                         await message.channel.send(
                             f"Deck {deck_id} nicht gefunden oder nicht öffentlich."
                         )
                         return
-                    cards_by_code = {c["code"]: c for c in cards}
+                    cards_by_code = index_cards(cards)
                     emojis = self._custom_emojis()
                     summary = build_deck_summary_embed(deck, emojis, cards_by_code)
                     # Direktanzeige (Bracket-Form): gleich rendern, Session ist offen.
@@ -669,6 +676,12 @@ class Marvel(commands.Cog):
                         await render_deck_image(deck, cards_by_code, session)
                         if not ask else None
                     )
+            except (asyncio.TimeoutError, aiohttp.ClientError):
+                await message.channel.send(
+                    f"marvelcdb antwortet gerade nicht – Deck {deck_id} konnte "
+                    f"nicht geladen werden. Bitte später erneut versuchen."
+                )
+                return
             except Exception as e:
                 await message.channel.send(f"Fehler beim Laden des Decks {deck_id}: {e}")
                 return

@@ -28,13 +28,14 @@ except ImportError:  # Pillow nicht installiert (z. B. fehlt im Deploy)
     Image = ImageDraw = ImageFont = None  # type: ignore
     _PIL_OK = False
 
-from card_formatter import TYPE_LABELS
+from card_formatter import TYPE_LABELS, card_image_url
 from deck_formatter import deck_card_count
 
 log = logging.getLogger(__name__)
 
-BASE = "https://de.marvelcdb.com"
-CACHE_DIR = Path(__file__).parent / "cache" / "img"
+# Kartenbilder (deutsch, WebP) kommen von mc.yl.gs. Eigener Cache-Ordner, damit
+# keine alten marvelcdb-PNGs aus `cache/img` weiterverwendet werden.
+CACHE_DIR = Path(__file__).parent / "cache" / "img-yl"
 
 # Gebündelte Schriften (DejaVu, frei weiterverteilbar) als garantierter
 # Fallback. Auf dem Deploy-Server (Linux) sind weder Segoe noch Arial
@@ -48,20 +49,26 @@ _BUNDLED = {
     "bolditalic": "DejaVuSans-BoldOblique.ttf",
 }
 
-# Layout-Konstanten (kompakt)
-CARD_W = 196
+# Layout-Konstanten. SCALE skaliert das gesamte Rendering proportional: Die
+# Kartenbilder liegen nativ bei ~300px Breite, wurden bisher aber auf 196px
+# heruntergerechnet – dabei wird der eingebrannte Kartentext unscharf und beim
+# Reinzoomen unleserlich. Mit SCALE 1.5 rendern die Karten in nativer Auflösung
+# (≈294px), das Bild wird größer und der Text bleibt beim Zoomen scharf.
+SCALE = 1.5
+CARD_W = round(196 * SCALE)
 CARD_H = round(CARD_W / 0.717)          # Seitenverhältnis MC-Karte
-HERO_W = round(CARD_W * 1.28)
-HERO_H = round(HERO_W / 0.717)
-GAP_X = 13
-GAP_Y = 16
-MARGIN = 26
+IDENT_W = CARD_W          # Identitätskarten (Held/Alter Ego) im Kopfblock
+IDENT_H = CARD_H
+IDENT_GAP = round(12 * SCALE)   # Abstand Kopftext → Identitätskartenreihe
+GAP_X = round(13 * SCALE)
+GAP_Y = round(16 * SCALE)
+MARGIN = round(26 * SCALE)
 INNER_COLS = 3       # max. Karten pro Zeile innerhalb einer Sektion
-MACRO_GAP = 30       # Abstand zwischen den Sektionsspalten
-BLOCK_GAP = 32       # vertikaler Abstand zwischen Sektionsblöcken (Platz für Rahmen)
-FRAME_PAD = 11       # Innenabstand des Kategorie-Rahmens
-FRAME_RADIUS = 16
-SECTION_HEADER_H = 30
+MACRO_GAP = round(30 * SCALE)   # Abstand zwischen den Sektionsspalten
+BLOCK_GAP = round(32 * SCALE)   # vertikaler Abstand zwischen Sektionsblöcken (Platz für Rahmen)
+FRAME_PAD = round(11 * SCALE)   # Innenabstand des Kategorie-Rahmens
+FRAME_RADIUS = round(16 * SCALE)
+SECTION_HEADER_H = round(30 * SCALE)
 AUTO_MAX_COLS = 3       # bei Auto-Layout maximal getestete Sektionsspalten
 TARGET_ASPECT = 1.45    # Ziel-Seitenverhältnis (Breite/Höhe) für Auto-Layout
 FG = (236, 236, 238)
@@ -126,21 +133,21 @@ FACTION_COLORS = {
 # --------------------------------------------------------------------------- #
 
 def _cache_path(code: str) -> Path:
-    return CACHE_DIR / f"{code}.png"
+    return CACHE_DIR / f"{code}.webp"
 
 
 async def _ensure_images(session, items: list[tuple[str, str | None]]) -> None:
-    """Lädt fehlende Kartenbilder in den Disk-Cache (max. 8 parallel)."""
+    """Lädt fehlende Kartenbilder in den Disk-Cache. Jedes Bild wird nur
+    einmal geladen; max. 4 Downloads parallel, um mc.yl.gs zu schonen."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(4)
 
-    async def one(code: str, imagesrc: str | None):
-        if not imagesrc:
+    async def one(code: str, url: str | None):
+        if not url:
             return
         path = _cache_path(code)
         if path.exists():
             return
-        url = imagesrc if imagesrc.startswith("http") else BASE + imagesrc
         async with sem:
             try:
                 async with session.get(url) as resp:
@@ -151,33 +158,74 @@ async def _ensure_images(session, items: list[tuple[str, str | None]]) -> None:
             except Exception as e:  # noqa: BLE001
                 log.debug("Bild für %s nicht ladbar: %s", code, e)
 
-    await asyncio.gather(*(one(code, src) for code, src in items))
+    await asyncio.gather(*(one(code, url) for code, url in items))
 
 
 # --------------------------------------------------------------------------- #
 # Kartenauswahl / Gruppierung
 # --------------------------------------------------------------------------- #
 
-def filter_cards(slots: dict, db: dict, hero_set: str | None) -> list[tuple[dict, int]]:
-    """Liefert (card, qty) aller Nicht-Set-Karten (keine Signatur-/Nemesis-Karten)."""
+def filter_cards(slots: dict, db: dict) -> list[tuple[dict, int]]:
+    """Liefert (card, qty) aller Deckkarten fürs Raster – inkl. der Karten des
+    Heldensets (Signaturkarten). Die Identitätskarten (Held/Alter Ego) selbst
+    stehen nicht in den Slots und werden separat im Kopfblock gezeigt; zur
+    Sicherheit werden ihre Typen hier trotzdem ausgeschlossen."""
     result = []
     for code, qty in slots.items():
         card = db.get(code)
         if card is None:
             continue
-        if hero_set and card.get("card_set_code") == hero_set:
-            continue  # gehört zum Set des Helden
+        if card.get("type_code") in ("hero", "alter_ego"):
+            continue  # gehört in den Identitäts-Kopfblock, nicht ins Raster
         result.append((card, qty))
     return result
 
 
+def identity_cards(hero_card: dict, db: dict) -> list[dict]:
+    """Alle Helden- und Alter-Ego-Seiten aus dem Set des Helden, sortiert:
+    Heldenseite(n) zuerst (nach Code), dann Alter Ego.
+
+    Normalfall: Held (…a) + Alter Ego (…b) = 2 Karten. Ant-Man, Wasp und Angel
+    besitzen zwei Heldenformen (…a und …c) → 3 Karten. Die Auswahl erfolgt über
+    `card_set_code`, damit keine Namen hartkodiert werden müssen."""
+    hero_set = hero_card.get("card_set_code")
+    ids = []
+    seen = set()  # `db` kann Alias-Einträge (marvelcdb_code) enthalten
+    if hero_set:
+        for card in db.values():
+            if (card.get("card_set_code") == hero_set
+                    and card.get("type_code") in ("hero", "alter_ego")
+                    and card.get("code") not in seen):
+                seen.add(card.get("code"))
+                ids.append(card)
+    if not ids:
+        ids = [hero_card]
+    type_rank = {"hero": 0, "alter_ego": 1}
+    ids.sort(key=lambda c: (type_rank.get(c.get("type_code"), 9), c.get("code", "")))
+    return ids
+
+
+def _kartenart_rank(card: dict) -> int:
+    """Sortierrang der Kartenart innerhalb einer Kategorie: Held (Signatur) →
+    Aspekt → Basis."""
+    faction = card.get("faction_code")
+    if faction == "hero":
+        return 0
+    if faction == "basic":
+        return 2
+    return 1  # Aspekt (Aggression/Gerechtigkeit/Führung/Schutz)
+
+
 def group_sort(cards: list[tuple[dict, int]]) -> list[tuple[dict, int]]:
+    """Sortiert nach Kartentyp (Kategorie), darin nach Kartenart
+    (Held → Aspekt → Basis) und schließlich alphabetisch."""
     def type_key(tc):
         return TYPE_ORDER.index(tc) if tc in TYPE_ORDER else len(TYPE_ORDER)
 
     return sorted(
         cards,
         key=lambda cq: (type_key(cq[0].get("type_code", "")),
+                        _kartenart_rank(cq[0]),
                         cq[0].get("name", "").lower()),
     )
 
@@ -513,7 +561,11 @@ def _inner_cols(n, cw):
 
 
 def _section_inner(items, cw, ch):
-    """Verteilt die Karten(stapel) per Masonry auf die Innenspalten."""
+    """Verteilt die Karten(stapel) platzsparend per Masonry auf die
+    Innenspalten (jeweils in die aktuell kürzeste Spalte). Die Karten werden
+    dabei nach Stapelhöhe absteigend eingefügt; bei gleicher Höhe – also für
+    die vielen Einzelkopien – bleibt dank stabiler Sortierung die von
+    `group_sort` vorgegebene Reihenfolge (Kartenart, alphabetisch) erhalten."""
     ic = _inner_cols(len(items), cw)
     col_h = [0] * ic
     placed = []
@@ -553,10 +605,10 @@ def _plan_layout(sections, hero_h, macro_cols):
 # Rendern (synchron, im Thread auszuführen)
 # --------------------------------------------------------------------------- #
 
-def _render(deck, hero_card, cards, deck_size) -> bytes:
-    title_font = _font(28)
-    section_font = _font(21)
-    info_font = _font(17)
+def _render(deck, hero_card, ids, cards, deck_size) -> bytes:
+    title_font = _font(round(28 * SCALE))
+    section_font = _font(round(21 * SCALE))
+    info_font = _font(round(17 * SCALE))
 
     card_imgs = {}
     for card, _ in cards:
@@ -564,6 +616,9 @@ def _render(deck, hero_card, cards, deck_size) -> bytes:
         if code not in card_imgs:
             cw, ch = _card_size(card.get("type_code", ""))
             card_imgs[code] = _load_card_img(code, cw, ch, card)
+
+    # Identitätskarten (Held, ggf. 2. Heldenform, Alter Ego) im Kopfblock
+    ident_imgs = [_load_card_img(c["code"], IDENT_W, IDENT_H, c) for c in ids]
 
     grouped = group_sort(cards)
 
@@ -578,13 +633,28 @@ def _render(deck, hero_card, cards, deck_size) -> bytes:
             sections.append((label, [], cw, ch))
         sections[-1][1].append((card, qty))
 
-    hero_block_h = HERO_H + 8
-
     aspect = ""
     try:
         aspect = json.loads(deck.get("meta") or "{}").get("aspect", "")
     except (ValueError, TypeError):
         pass
+
+    # Kopftext des Identitätsblocks (Deckname, Held·Aspekt, Deck-ID·Kartenzahl)
+    sub = deck.get("hero_name") or hero_card.get("name", "")
+    if aspect:
+        sub += f"  ·  {_ASPECT_LABELS_DE.get(aspect, aspect.capitalize())}"
+    info = f"Deck {deck.get('id', '')}  ·  {deck_size} Karten"
+    header_lines = (
+        (title_font, deck.get("name", ""), FG, round(36 * SCALE), round(6 * SCALE)),
+        (section_font, sub, (190, 190, 198), round(27 * SCALE), round(6 * SCALE)),
+        (info_font, info, (150, 150, 158), round(22 * SCALE), 0),
+    )
+    _measure = ImageDraw.Draw(Image.new("RGB", (4, 4)))
+    header_h = sum(lh * max(1, len(_wrap(_measure, txt, fnt, BLOCK_W))) + gap
+                   for fnt, txt, _col, lh, gap in header_lines)
+
+    hero_block_h = header_h + IDENT_GAP + IDENT_H
+
     accent = FACTION_COLORS.get(
         aspect, FACTION_COLORS.get(hero_card.get("faction_code"),
                                    FACTION_COLORS["hero"]))[0]
@@ -617,26 +687,20 @@ def _render(deck, hero_card, cards, deck_size) -> bytes:
     canvas = Image.alpha_composite(canvas, panel).convert("RGB")
     draw = ImageDraw.Draw(canvas)
 
-    hero_img = _load_card_img(hero_card["code"], HERO_W, HERO_H, hero_card)
-
-    def draw_hero(x, y):
-        _paste_card(canvas, hero_img, x, y)
-        sub = hero_card.get("name", deck.get("hero_name", ""))
-        if aspect:
-            sub += f"  ·  {_ASPECT_LABELS_DE.get(aspect, aspect.capitalize())}"
-        info = f"Deck {deck.get('id', '')}  ·  {deck_size} Karten"
-        tx = x + HERO_W + 22
-        tw = max(80, x + BLOCK_W - tx)
-        ty = y + 4
-        for fnt, txt, col, lh, gap in (
-            (title_font, deck.get("name", ""), FG, 36, 6),
-            (section_font, sub, (190, 190, 198), 27, 6),
-            (info_font, info, (150, 150, 158), 22, 0),
-        ):
-            for ln in _wrap(draw, txt, fnt, tw):
-                draw.text((tx, ty), ln, font=fnt, fill=col)
+    def draw_identity(x, y):
+        # Kopftext oben über die volle Blockbreite
+        ty = y
+        for fnt, txt, col, lh, gap in header_lines:
+            for ln in _wrap(draw, txt, fnt, BLOCK_W):
+                draw.text((x, ty), ln, font=fnt, fill=col)
                 ty += lh
             ty += gap
+        # Identitätskarten als gleich große Reihe darunter
+        cx = x
+        cy = y + header_h + IDENT_GAP
+        for img in ident_imgs:
+            _paste_card(canvas, img, cx, cy)
+            cx += IDENT_W + GAP_X
 
     def draw_section(label, items, cw, ch, x, y):
         draw.text((x, y), label, font=section_font, fill=heading_col)
@@ -651,12 +715,16 @@ def _render(deck, hero_card, cards, deck_size) -> bytes:
 
     for kind, payload, x, y in placements:
         if kind == "hero":
-            draw_hero(x, y)
+            draw_identity(x, y)
         else:
             draw_section(payload[0], payload[1], payload[2], payload[3], x, y)
 
+    # JPEG statt PNG: Die Grafik besteht überwiegend aus fotografischen
+    # Kartenbildern, für die PNG sehr groß wird (bei nativer Auflösung >7 MB,
+    # nahe Discords Upload-Limit). JPEG q90 liefert praktisch dieselbe Qualität
+    # bei einem Bruchteil der Größe (~2 MB).
     buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
+    canvas.save(buf, format="JPEG", quality=90)
     return buf.getvalue()
 
 
@@ -678,21 +746,21 @@ async def render_deck_image(deck: dict, cards_by_code: dict, session) -> bytes |
             log.warning("Held %s nicht im Karten-Cache – keine Grafik.", hero_code)
             return None
 
-        hero_set = hero_card.get("card_set_code")
-        cards = filter_cards(deck.get("slots") or {}, cards_by_code, hero_set)
+        cards = filter_cards(deck.get("slots") or {}, cards_by_code)
         if not cards:
             return None
 
-        needed = [(hero_card["code"], hero_card.get("imagesrc"))]
-        seen = {hero_card["code"]}
+        ids = identity_cards(hero_card, cards_by_code)
+        needed = [(c["code"], card_image_url(c)) for c in ids]
+        seen = {c["code"] for c in ids}
         for card, _ in cards:
             if card["code"] not in seen:
                 seen.add(card["code"])
-                needed.append((card["code"], card.get("imagesrc")))
+                needed.append((card["code"], card_image_url(card)))
 
         await _ensure_images(session, needed)
         deck_size = deck_card_count(deck, cards_by_code)
-        return await asyncio.to_thread(_render, deck, hero_card, cards, deck_size)
+        return await asyncio.to_thread(_render, deck, hero_card, ids, cards, deck_size)
     except Exception as e:  # noqa: BLE001
         log.warning("Deck-Grafik fehlgeschlagen: %s", e)
         return None

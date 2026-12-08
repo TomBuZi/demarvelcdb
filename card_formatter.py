@@ -26,6 +26,10 @@ _ICON_DEFAULTS = {
     "hazard":       "",
     "consequential_damage": "",
     "infinite":     "",
+    "per_group":    "👥",
+    # Set-Symbole in Kartenverweisen, z. B. „Magneto ([xmen]172B)“
+    "dd":           "Deadpool ",
+    "xmen":         "X-Men ",
 }
 
 def _build_icon_map(custom: dict) -> dict:
@@ -33,6 +37,8 @@ def _build_icon_map(custom: dict) -> dict:
     for key, default in _ICON_DEFAULTS.items():
         result[key] = custom.get(f"cardicon_{key}") or default
     result["per_hero"] = custom.get("cardicon_per_player") or result["per_hero"]
+    # `[cost]` steht im Kartentext für das Folgeschaden-Symbol.
+    result["cost"] = result["consequential_damage"] or "💥"
     return result
 
 FACTION_COLORS = {
@@ -116,7 +122,23 @@ _STAT_LABELS = {
     },
 }
 
-IMAGE_BASE = "https://marvelcdb.com"
+IMAGE_BASE = "https://mc.yl.gs"
+# Quellenhinweis in der Fußzeile jeder Karte (Discord-Fußzeilen können keine
+# Links enthalten – der Kartentitel verlinkt bereits auf mc.yl.gs).
+SOURCE_FOOTER = "Powered by mc.yl.gs"
+
+
+def card_image_url(card: dict) -> str | None:
+    """Absolute Bild-URL einer Karte. `image_url` trägt einen `?v=`-Zusatz,
+    der sich nur ändert, wenn das Bild ausgetauscht wird – dadurch bleiben
+    Discords Media-Proxy-Cache und unser Disk-Cache gültig."""
+    url = card.get("image_url")
+    if url:
+        return url
+    src = card.get("imagesrc")
+    if not src:
+        return None
+    return src if src.startswith("http") else IMAGE_BASE + src
 
 
 def _html_to_discord(text: str) -> str:
@@ -124,6 +146,7 @@ def _html_to_discord(text: str) -> str:
     text = re.sub(r"<i>(.*?)</i>", r"*\1*", text, flags=re.DOTALL)
     text = re.sub(r"<em>(.*?)</em>", r"*\1*", text, flags=re.DOTALL)
     text = re.sub(r"<strong>(.*?)</strong>", r"**\1**", text, flags=re.DOTALL)
+    text = re.sub(r"\n?<hr\s*/?>\n?", "\n", text)
     text = re.sub(r"<br\s*/?>", "\n", text)
     text = re.sub(r"<[^>]+>", "", text)
     text = re.sub(r"\[\[(.+?)]]", r"***\1***", text)
@@ -179,15 +202,16 @@ def build_embed(card: dict, custom_emojis: dict | None = None, lang: str = "de")
     url = card.get("url") or ""
     embed = discord.Embed(title=title, color=color, url=url)
 
-    imagesrc = card.get("imagesrc")
-    if imagesrc:
-        embed.set_thumbnail(url=IMAGE_BASE + imagesrc)
+    image_url = card_image_url(card)
+    if image_url:
+        embed.set_thumbnail(url=image_url)
 
     type_label   = type_map.get(type_code, type_code)
     faction_name = card.get("faction_name", "")
     all_packs    = card.get("all_packs") or [{"pack_name": card.get("pack_name", ""), "position": card.get("position"), "quantity": card.get("quantity")}]
     traits       = card["traits"] if "traits" in card else card.get("real_traits")
-    show_faction = faction_name and faction_name.lower() not in (type_code, "hero", "villain", "encounter")
+    show_faction = (faction_name and faction != "encounter"
+                    and faction_name.lower() not in (type_code, "hero", "villain", "encounter"))
     desc = f"{faction_name}\n**{type_label}**" if show_faction else f"**{type_label}**"
 
     # Werte
@@ -324,4 +348,5 @@ def build_embed(card: dict, custom_emojis: dict | None = None, lang: str = "de")
         desc += "\n\n*" + "\n".join(pack_lines) + "*"
 
     embed.description = desc
+    embed.set_footer(text=SOURCE_FOOTER)
     return embed

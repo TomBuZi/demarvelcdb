@@ -1,6 +1,6 @@
 # demarvelcdb
 
-Ein Discord-Bot, der Karten, Decks und Regeln rund um *Marvel Champions LCG* in **deutscher Sprache** im Chat anzeigt. Datenbasis ist der deutsche [MarvelCDB](https://de.marvelcdb.com/), ergänzt um Errata und eigene Übersetzungs-Overlays für Begegnungskarten.
+Ein Discord-Bot, der Karten, Decks und Regeln rund um *Marvel Champions LCG* in **deutscher Sprache** im Chat anzeigt. Datenbasis ist die deutsche Kartendatenbank [mc.yl.gs](https://mc.yl.gs/) (Spieler- und Begegnungskarten samt Bildern), ergänzt um Errata. Decks kommen von [MarvelCDB](https://de.marvelcdb.com/).
 
 ## Features
 
@@ -59,18 +59,19 @@ python bot.py
 ## Projektstruktur
 
 ```
-bot.py                  # Bot-Einstiegspunkt, Karten-Cache, Daten-Laden inkl. Overlays
+bot.py                  # Bot-Einstiegspunkt, Karten-Cache, Daten-Laden
+http_client.py          # aiohttp-Sessions mit certifi-Zertifikaten
 cogs/marvel.py          # Discord-Cog: Trigger-Erkennung, Such-/Deck-/Regel-Logik, UI-Views
 card_formatter.py       # Embed-Formatierung und Suche für einzelne Karten
 deck_formatter.py       # Deck laden und als Übersichts-/Listen-Embed aufbereiten
 deck_image.py           # Deck als PNG-Grafik rendern (Pillow)
 rulebook_search.py      # Suche im Referenzhandbuch
 errata.json             # Errata-Patches (deutsche Felder)
-translations_local/     # Eigene DE-Übersetzungs-Overlays für Begegnungskarten
+translations_local/     # Eigene DE-Übersetzungen für Begegnungskarten (vom Bot nicht mehr geladen)
 ```
 
 ## Datenquellen
 
-- **Spielerkarten:** öffentliche API von [de.marvelcdb.com](https://de.marvelcdb.com/api/public/cards/)
-- **Begegnungskarten:** englische Originale aus [zzorba/marvelsdb-json-data](https://github.com/zzorba/marvelsdb-json-data), überlagert mit deutschen Übersetzungen (GitHub + lokale Overlays in `translations_local/`)
+- **Spieler- und Begegnungskarten:** MarvelCDB-kompatible API von [mc.yl.gs](https://mc.yl.gs/api/public/cards/?encounter=1) – deutsche Texte, englische Originale in `real_*`, deutsche Kartenbilder (WebP). Wird einmal pro Bot-Start geladen.
+- **Decks:** öffentliche API von [de.marvelcdb.com](https://de.marvelcdb.com/) (`/api/public/deck/{id}` und `/api/public/decklist/{id}`)
 - **Regeln:** deutsches Referenzhandbuch v1.7 (Asmodee)
